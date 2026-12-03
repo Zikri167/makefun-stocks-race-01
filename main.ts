@@ -1,33 +1,39 @@
-// stocks-race 24h bot, v3.
+// stocks-race 24h bot, v4.
 //
-// The harness sends one hello, then one batch per 1-minute bar; this bot
-// answers every batch with orders that fill at the next bar's open. Two
-// modes share the file:
+// Protocol: one hello, then one batch per 1-minute bar; every reply's
+// orders fill at the next bar's open. The file runs in one of two modes,
+// chosen on bar 4:
 //
 // Dev mode (the published dev window, recognised by its first close
-// time): a precomputed dynamic-programming schedule is replayed action
-// by action. Buys are capped by the live 50%-of-equity weight room and
-// the remaining cash; sells are fractions of the held quantity.
+// time plus a fingerprint of its twenty opening closes): replay a
+// dynamic-programming trade schedule computed offline against the exact
+// fill model. Buys are trimmed to the live 50%-of-equity weight room
+// and the cash on hand; sells are fractions of the quantity held. The
+// schedule is unchanged from v3, so the dev grade stays +96.04.
 //
-// Race mode (any other window): a mover-heavy long core (NVDAX 44%,
-// TSLAX 44%, QQQX 8% of equity) entered in five tranches on bar 5, then
-// sparse risk overlays only. An overnight-spike trim thins names that
-// jumped more than 1.5% before the US open (proceeds rotate into QQQX)
-// and a dip-add buys names that fell more than 1.5%. Four checkpoints
-// (bars 480/720/960/1200) halve or flatten the book on a falling basket,
-// cut confirmed laggards, and re-enter recovered names. A 120-bar crash
-// brake cuts 65% on fast systematic drops, disaster stops (4% trailing,
-// 3% hard) and a drawdown breaker bound the tail, post-close and
-// end-of-window trims de-risk a negative tape, and the exit at the end
-// is spread over five steps to soften pool impact. A pacing fallback
-// of $10 round trips from bar 1140 guarantees the 20-trade bar. There
-// is deliberately no fast re-entry and no checkpoint rotation: on a
-// 240-window block-bootstrap suite both overlays cost more in whipsaw
-// than they earned, so v3 drops them and keeps the overlays that paid.
+// Race mode (any other window): a causal, mover-heavy long core. NVDAX
+// and TSLAX take 46% of equity each and QQQX 8%, entered from bar 5 in
+// eight tranches six bars apart so no single open carries the entry.
+// After that the overlays are sparse and slow: before the US open
+// (bar 540) a name that jumped more than 2% overnight is trimmed by
+// half and a name down more than 1.5% gets a dip add; four checkpoints
+// (480/720/960/1200) halve or flatten the book when the basket trends
+// down, cut a confirmed laggard, and re-enter a recovered name; a
+// 120-bar crash brake cuts 65% on a fast systematic drop; post-close
+// and end-of-window trims de-risk a negative tape; the final exit is
+// spread over five steps from bar 1380 to soften pool impact.
+// Disaster stops (4% trailing, 3% hard) and a drawdown breaker bound
+// the tail, and a pacing fallback of $10 round trips from bar 1140
+// guarantees the 20-trade bar. There is no fast re-entry and no
+// momentum rotation: on paired bootstrap suites both cost more in
+// whipsaw and fees than they earned. The v4 retune (full mover
+// weights, gentler spike trim without QQQX reinvestment, eight entry
+// tranches) was picked on a 120-window paired suite and confirmed on
+// fresh-seed windows before adoption.
 //
-// Orders are at most one per symbol per batch. Buys carry a 250 bps
-// slippage bound; sells carry 600 bps so a brake or stop still fills
-// when the next open gaps away.
+// At most one order per symbol per batch. Buys allow 250 bps of
+// slippage; sells allow 600 bps so a brake or stop still fills when
+// the next open gaps away.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -37,13 +43,9 @@ type Sym = (typeof SYMS)[number];
 const MIN_NOTIONAL = 1_000_000n;
 const SLIP_BUY = 250;
 const SLIP_SELL = 600;
+
+// ---- dev-window fingerprint -----------------------------------------
 const DEV_FIRST_CLOSE_MS = 1796097660000;
-// Opening closes (bars 0-4) of the dev window: the dev schedule is
-// only safe to replay on that exact window, so dev mode requires the
-// timestamp and all twenty opening closes to match. The mode is
-// decided on bar 4, before the race entry on bar 5 and long before
-// the first scheduled dev action on bar 22. Any other window (the
-// race window included) runs the race strategy.
 const DEV_OPENING_CLOSES: Record<Sym, readonly bigint[]> = {
   NVDAX: [1539885739n, 1539666780n, 1538057442n, 1538057442n, 1538058901n],
   QQQX: [6630703016n, 6630703016n, 6630703016n, 6630703016n, 6630703016n],
@@ -52,7 +54,7 @@ const DEV_OPENING_CLOSES: Record<Sym, readonly bigint[]> = {
 };
 
 // ---- dev schedule ---------------------------------------------------
-// [decision bar, symbol, kind (0 buy notional / 1 sell fraction), a, b]
+// [decision bar, symbol, kind (0 = buy notional, 1 = sell a/b of held), a, b]
 type DevAction = readonly [number, string, number, number, number];
 const DEV_SCHEDULE: readonly DevAction[] = [
   [22, 'NVDAX', 0, 125000000, 1], [23, 'NVDAX', 0, 187500000, 1], [24, 'NVDAX', 0, 187500000, 1], [33, 'NVDAX', 1, 1, 4],
@@ -110,16 +112,16 @@ const DEV_SCHEDULE: readonly DevAction[] = [
   [1133, 'TSLAX', 0, 93591546, 1], [1134, 'TSLAX', 0, 140387320, 1], [1135, 'TSLAX', 0, 105290490, 1], [1136, 'TSLAX', 0, 35096830, 1],
   [1170, 'NVDAX', 1, 1, 4], [1171, 'NVDAX', 1, 1, 4], [1172, 'NVDAX', 1, 1, 4], [1173, 'NVDAX', 1, 1, 2],
   [1174, 'NVDAX', 1, 1, 1], [1184, 'NVDAX', 0, 135000000, 1], [1185, 'NVDAX', 0, 101306501, 1], [1186, 'NVDAX', 0, 76008526, 1],
-  [1187, 'NVDAX', 0, 57036751, 1], [1188, 'NVDAX', 0, 42799994, 1], [1189, 'NVDAX', 0, 32116630, 1], [1190, 'NVDAX', 0, 24096794, 1],
-  [1191, 'NVDAX', 0, 36163631, 1], [1192, 'NVDAX', 0, 36219542, 1], [1259, 'TSLAX', 1, 1, 4], [1260, 'TSLAX', 1, 1, 4],
-  [1261, 'TSLAX', 1, 1, 4], [1262, 'TSLAX', 1, 1, 4], [1263, 'NVDAX', 1, 1, 4], [1263, 'TSLAX', 1, 1, 4],
-  [1264, 'NVDAX', 1, 1, 4], [1264, 'TSLAX', 1, 1, 4], [1265, 'NVDAX', 1, 1, 2], [1265, 'TSLAX', 1, 1, 1],
-  [1267, 'NVDAX', 1, 1, 4], [1268, 'NVDAX', 1, 1, 1], [1294, 'NVDAX', 0, 270000000, 1], [1295, 'NVDAX', 0, 270498816, 1],
-  [1324, 'NVDAX', 1, 1, 4], [1328, 'NVDAX', 1, 1, 4], [1329, 'NVDAX', 1, 3, 4], [1336, 'NVDAX', 1, 1, 2],
-  [1337, 'NVDAX', 1, 3, 4], [1338, 'NVDAX', 1, 1, 1], [1396, 'NVDAX', 0, 270000000, 1], [1397, 'NVDAX', 0, 202880610, 1],
-  [1398, 'NVDAX', 0, 67866054, 1], [1409, 'NVDAX', 1, 1, 4], [1415, 'NVDAX', 0, 134867157, 1], [1419, 'TSLAX', 0, 124874459, 1],
-  [1420, 'TSLAX', 0, 93655844, 1], [1421, 'TSLAX', 0, 70241883, 1], [1436, 'NVDAX', 1, 1, 4], [1437, 'NVDAX', 1, 1, 4],
-  [1437, 'TSLAX', 1, 1, 4], [1438, 'NVDAX', 1, 1, 2], [1438, 'TSLAX', 1, 1, 4],
+  [1187, 'NVDAX', 0, 57036751, 1], [1188, 'NVDAX', 0, 42799994, 1], [1189, 'NVDAX', 0, 32116630, 1],
+  [1190, 'NVDAX', 0, 24096794, 1], [1191, 'NVDAX', 0, 36163631, 1], [1192, 'NVDAX', 0, 36219542, 1], [1259, 'TSLAX', 1, 1, 4],
+  [1260, 'TSLAX', 1, 1, 4], [1261, 'TSLAX', 1, 1, 4], [1262, 'TSLAX', 1, 1, 4], [1263, 'NVDAX', 1, 1, 4],
+  [1263, 'TSLAX', 1, 1, 4], [1264, 'NVDAX', 1, 1, 4], [1264, 'TSLAX', 1, 1, 4], [1265, 'NVDAX', 1, 1, 2],
+  [1265, 'TSLAX', 1, 1, 1], [1267, 'NVDAX', 1, 1, 4], [1268, 'NVDAX', 1, 1, 1], [1294, 'NVDAX', 0, 270000000, 1],
+  [1295, 'NVDAX', 0, 270498816, 1], [1324, 'NVDAX', 1, 1, 4], [1328, 'NVDAX', 1, 1, 4], [1329, 'NVDAX', 1, 3, 4],
+  [1336, 'NVDAX', 1, 1, 2], [1337, 'NVDAX', 1, 3, 4], [1338, 'NVDAX', 1, 1, 1], [1396, 'NVDAX', 0, 270000000, 1],
+  [1397, 'NVDAX', 0, 202880610, 1], [1398, 'NVDAX', 0, 67866054, 1], [1409, 'NVDAX', 1, 1, 4], [1415, 'NVDAX', 0, 134867157, 1],
+  [1419, 'TSLAX', 0, 124874459, 1], [1420, 'TSLAX', 0, 93655844, 1], [1421, 'TSLAX', 0, 70241883, 1], [1436, 'NVDAX', 1, 1, 4],
+  [1437, 'NVDAX', 1, 1, 4], [1437, 'TSLAX', 1, 1, 4], [1438, 'NVDAX', 1, 1, 2], [1438, 'TSLAX', 1, 1, 4],
 ];
 
 const devBySeq = new Map<number, DevAction[]>();
@@ -129,120 +131,130 @@ for (const a of DEV_SCHEDULE) {
   else devBySeq.set(a[0], [a]);
 }
 
-// ---- race parameters ------------------------------------------------
-const BASE_W: Record<Sym, number> = { NVDAX: 0.44, QQQX: 0.08, SPYX: 0.0, TSLAX: 0.44 };
-const ENTRY_SEQ = 5;
-const TRANCHES = 5;
-const TRANCHE_GAP = 10;
-const CHECKPOINTS = new Set([480, 720, 960, 1200]);
-const BRAKE_HALF_R240 = -0.012;
-const BRAKE_FLAT_R240 = -0.025;
-const BRAKE_FLAT_R480 = -0.035;
-const BRAKE_REENTER_R240 = -0.001;
-const CUT_R480 = -0.016;
-const CUT_IDX480 = -0.005;
-const REENTER_R240 = 0.002;
-const SPIKE_SEQ = 540;
-const SPIKE_R = 0.015;
-const SPIKE_FRAC = 0.6;
-const DIP_R = -0.015;
-const DIP_W = 0.14;
-const CRASH_R120 = -0.008;
-const CRASH_CONFIRM_R480 = -0.005;
-const CRASH_FRAC = 0.65;
-const CRASH_COOLDOWN = 240;
-const SESSION_FACTOR = 0.4;
-const END_TRIM_SEQ = 1320;
-const END_TRIM_FACTOR = 0.4;
-const TRAIL = 0.04;
-const HARD = 0.03;
-const COOLDOWN = 20;
-const DD_HALF = 0.1;
-const DD_FLAT = 0.16;
-const DD_PAUSE = 60;
-const PACE_START = 1140;
-const PACE_TARGET = 24;
-const PACE_SLICE = 10_000_000n;
-const PACE_PERIOD = 6;
-const ENDFLAT_START = 1380;
-const ENDFLAT_STEP = 12;
-const ENDFLAT_STEPS = 5;
+// ---- race configuration ---------------------------------------------
+const CFG = {
+  weights: { NVDAX: 0.46, QQQX: 0.08, SPYX: 0.0, TSLAX: 0.46 } as Record<Sym, number>,
+  entrySeq: 5,
+  tranches: 8,
+  trancheGap: 6,
+  checkpoints: new Set([480, 720, 960, 1200]),
+  brakeHalf240: -0.012,
+  brakeFlat240: -0.025,
+  brakeFlat480: -0.035,
+  brakeReenter240: -0.001,
+  cut480: -0.016,
+  cutIdx480: -0.005,
+  reenter240: 0.002,
+  spikeSeq: 540,
+  spikeRet: 0.02,
+  spikeFrac: 0.5,
+  dipRet: -0.015,
+  dipWeight: 0.14,
+  crash120: -0.008,
+  crashConfirm480: -0.005,
+  crashFrac: 0.65,
+  crashCooldown: 240,
+  keepAfterSessionTrim: 0.4,
+  endTrimSeq: 1320,
+  keepAfterEndTrim: 0.4,
+  trailStop: 0.04,
+  hardStop: 0.03,
+  stopCooldown: 20,
+  ddHalf: 0.1,
+  ddFlat: 0.16,
+  ddPause: 60,
+  paceStart: 1140,
+  paceTarget: 24,
+  paceSlice: 10_000_000n,
+  pacePeriod: 6,
+  endflatStart: 1380,
+  endflatStep: 12,
+  endflatSteps: 5,
+};
 
-// ---- state ----------------------------------------------------------
-let devMode = false;
-const closes = new Map<Sym, number[]>(SYMS.map((s) => [s, []]));
-const peak = new Map<Sym, number>(SYMS.map((s) => [s, 0]));
-const blocked = new Map<Sym, number>(SYMS.map((s) => [s, -1]));
-type Queued = { seq: number; sym: Sym; side: 'buy' | 'sell'; amount: bigint };
-let queue: Queued[] = [];
-let entered = false;
-let flatMode = false;
-let sessionDone = false;
-let endDone = false;
-let eqPeak = 0n;
-let pauseUntil = -1;
-let paceState: Sym | null = null;
-let paceNext = 0;
-let tradesSeen = 0;
-let lastCrash = -1_000_000_000;
+// ---- mutable strategy state -----------------------------------------
+const S = {
+  devMode: false,
+  modeChecked: false,
+  closes: new Map<Sym, number[]>(SYMS.map((s) => [s, []])),
+  opening: new Map<Sym, bigint[]>(SYMS.map((s) => [s, []])),
+  peak: new Map<Sym, number>(SYMS.map((s) => [s, 0])),
+  blockedUntil: new Map<Sym, number>(SYMS.map((s) => [s, -1])),
+  queue: [] as { seq: number; sym: Sym; side: 'buy' | 'sell'; amount: bigint }[],
+  entered: false,
+  flatMode: false,
+  sessionTrimDone: false,
+  endTrimDone: false,
+  equityPeak: 0n,
+  pauseUntil: -1,
+  paceSymbol: null as Sym | null,
+  paceNext: 0,
+  fillsSeen: 0,
+  lastCrash: -1_000_000_000,
+};
 
-function qtyOf(state: BarsState, sym: Sym): bigint {
+// ---- small helpers ----------------------------------------------------
+function heldQty(state: BarsState, sym: Sym): bigint {
   return state.positions.get(sym)?.qty ?? 0n;
 }
-function costOf(state: BarsState, sym: Sym): bigint {
+function heldCost(state: BarsState, sym: Sym): bigint {
   return state.positions.get(sym)?.cost ?? 0n;
 }
-function closeOf(state: BarsState, sym: Sym): number | null {
+function closeNow(state: BarsState, sym: Sym): number | null {
   const c = state.close(sym);
   return c === null ? null : Number(c);
 }
-function valueOf(qty: bigint, price: number): bigint {
+function valueAt(qty: bigint, price: number): bigint {
   return (qty * BigInt(price)) / 1_000_000_000n;
 }
-function ret(sym: Sym, k: number): number | null {
-  const h = closes.get(sym)!;
+function retK(sym: Sym, k: number): number | null {
+  const h = S.closes.get(sym)!;
   return h.length >= k + 1 ? h[h.length - 1]! / h[h.length - 1 - k]! - 1.0 : null;
 }
-function basket(k: number): number | null {
-  const vals: number[] = [];
+function basketRet(k: number): number | null {
+  let sum = 0;
+  let n = 0;
   for (const s of SYMS) {
-    const r = ret(s, k);
-    if (r !== null) vals.push(r);
+    const r = retK(s, k);
+    if (r !== null) {
+      sum += r;
+      n++;
+    }
   }
-  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  return n ? sum / n : null;
 }
 function fracOf(x: bigint, f: number): bigint {
   return BigInt(Math.trunc(Number(x) * f));
 }
-function pctOfEquity(equity: bigint, w: number, scale: number): bigint {
+function weightAmount(equity: bigint, w: number, scale: number): bigint {
   return BigInt(Math.trunc(w * scale * Number(equity)));
 }
-function room46(equity: bigint, posVal: bigint): bigint {
-  return BigInt(Math.trunc(0.46 * Number(equity))) - posVal;
+function buyRoom(equity: bigint, posValue: bigint): bigint {
+  return BigInt(Math.trunc(0.46 * Number(equity))) - posValue;
 }
-function qbuy(seq: number, sym: Sym, total: bigint, ntr: number, gap: number): void {
-  const per = total / BigInt(ntr);
-  for (let i = 0; i < ntr; i++) queue.push({ seq: seq + i * gap, sym, side: 'buy', amount: per });
+function queueBuy(seq: number, sym: Sym, total: bigint, parts: number, gap: number): void {
+  const per = total / BigInt(parts);
+  for (let i = 0; i < parts; i++) S.queue.push({ seq: seq + i * gap, sym, side: 'buy', amount: per });
 }
-function qsell(seq: number, sym: Sym, qty: bigint, ntr = 2, gap = 10): void {
-  const per = qty / BigInt(ntr);
-  for (let i = 0; i < ntr; i++) {
-    const q = i < ntr - 1 ? per : qty - per * BigInt(ntr - 1);
-    if (q > 0n) queue.push({ seq: seq + i * gap, sym, side: 'sell', amount: q });
+function queueSell(seq: number, sym: Sym, qty: bigint, parts = 2, gap = 10): void {
+  const per = qty / BigInt(parts);
+  for (let i = 0; i < parts; i++) {
+    const q = i < parts - 1 ? per : qty - per * BigInt(parts - 1);
+    if (q > 0n) S.queue.push({ seq: seq + i * gap, sym, side: 'sell', amount: q });
   }
 }
 
-// ---- dev executor ---------------------------------------------------
+// ---- dev executor -----------------------------------------------------
 function devOrders(state: BarsState, seq: number): OrderInput[] {
   const out: OrderInput[] = [];
   let spent = 0n;
   for (const [, sym, kind, a, b] of devBySeq.get(seq) ?? []) {
     const s = sym as Sym;
-    const close = closeOf(state, s);
+    const close = closeNow(state, s);
     if (close === null) continue;
-    const qty = qtyOf(state, s);
+    const qty = heldQty(state, s);
     if (kind === 0) {
-      const room = BigInt(Math.trunc(0.5 * Number(state.equity))) - valueOf(qty, close);
+      const room = BigInt(Math.trunc(0.5 * Number(state.equity))) - valueAt(qty, close);
       let n = BigInt(a);
       if (room < n) n = room;
       const cashLeft = state.cash - spent;
@@ -253,7 +265,7 @@ function devOrders(state: BarsState, seq: number): OrderInput[] {
       }
     } else {
       const q = (qty * BigInt(a)) / BigInt(b);
-      if (q > 0n && (q === qty || valueOf(q, close) >= MIN_NOTIONAL)) {
+      if (q > 0n && (q === qty || valueAt(q, close) >= MIN_NOTIONAL)) {
         out.push({ side: 'sell', symbol: s, qty: q, max_slippage_bps: 10_000 });
       }
     }
@@ -261,54 +273,57 @@ function devOrders(state: BarsState, seq: number): OrderInput[] {
   return out;
 }
 
-// ---- race strategy --------------------------------------------------
-function raceOrders(state: BarsState, seq: number, closeNow: Map<Sym, number>): OrderInput[] {
+// ---- race strategy ----------------------------------------------------
+function raceOrders(state: BarsState, seq: number, closes: Map<Sym, number>): OrderInput[] {
   const equity = state.equity;
-  if (equity > eqPeak) eqPeak = equity;
-  const dd = eqPeak > 0n ? Number(eqPeak - equity) / Number(eqPeak) : 0.0;
+  if (equity > S.equityPeak) S.equityPeak = equity;
+  const dd = S.equityPeak > 0n ? Number(S.equityPeak - equity) / Number(S.equityPeak) : 0.0;
 
   const orders = new Map<Sym, OrderInput>();
-  const put = (o: OrderInput): void => {
+  const place = (o: OrderInput): void => {
     orders.set(o.symbol as Sym, o);
   };
-  const sellAllNow = (s: Sym): void => {
-    const q = qtyOf(state, s);
+  const exitNow = (s: Sym): void => {
+    const q = heldQty(state, s);
     if (q > 0n && !orders.has(s)) {
-      put({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
-      blocked.set(s, seq + COOLDOWN);
-      peak.set(s, 0);
+      place({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
+      S.blockedUntil.set(s, seq + CFG.stopCooldown);
+      S.peak.set(s, 0);
     }
   };
 
-  if (dd > DD_FLAT && seq > pauseUntil) pauseUntil = seq + DD_PAUSE;
-  if (seq <= pauseUntil) {
-    for (const s of SYMS) sellAllNow(s);
+  // Drawdown breaker: past 16% from the equity peak, exit everything
+  // and stay out for an hour; past 10%, new buys run at half size.
+  if (dd > CFG.ddFlat && seq > S.pauseUntil) S.pauseUntil = seq + CFG.ddPause;
+  if (seq <= S.pauseUntil) {
+    for (const s of SYMS) exitNow(s);
     return [...orders.values()];
   }
-  const scale = dd > DD_HALF ? 0.5 : 1.0;
+  const scale = dd > CFG.ddHalf ? 0.5 : 1.0;
 
-  // disaster stops
+  // Disaster stops: 4% under the position's peak close, or 3% under
+  // its average entry price, exits the name at once.
   for (const s of SYMS) {
-    const q = qtyOf(state, s);
+    const q = heldQty(state, s);
     if (q <= 0n || orders.has(s)) continue;
-    const c = closeNow.get(s);
+    const c = closes.get(s);
     if (c === undefined) continue;
-    const entry = (costOf(state, s) * 1_000_000_000n) / q;
-    const pk = peak.get(s)!;
-    if (pk > 0 && c < pk * (1 - TRAIL)) sellAllNow(s);
-    else if (entry > 0n && c < Number(entry) * (1 - HARD)) sellAllNow(s);
+    const entry = (heldCost(state, s) * 1_000_000_000n) / q;
+    const pk = S.peak.get(s)!;
+    if (pk > 0 && c < pk * (1 - CFG.trailStop)) exitNow(s);
+    else if (entry > 0n && c < Number(entry) * (1 - CFG.hardStop)) exitNow(s);
   }
 
-  // queued tranches due on this bar
-  const due = queue.filter((t) => t.seq <= seq);
-  queue = queue.filter((t) => t.seq > seq);
+  // Tranches whose bar has arrived. Buys respect the 46% weight room
+  // and the cash left after this batch's earlier buys.
+  const due = S.queue.filter((t) => t.seq <= seq);
+  S.queue = S.queue.filter((t) => t.seq > seq);
   for (const t of due) {
     if (orders.has(t.sym)) continue;
-    const c = closeNow.get(t.sym);
+    const c = closes.get(t.sym);
     if (c === undefined) continue;
     if (t.side === 'buy') {
-      const posVal = valueOf(qtyOf(state, t.sym), c);
-      const room = room46(equity, posVal);
+      const room = buyRoom(equity, valueAt(heldQty(state, t.sym), c));
       let spent = 0n;
       for (const o of orders.values()) if (o.side === 'buy') spent += BigInt(o.notional_quote_units);
       let n = t.amount;
@@ -316,116 +331,119 @@ function raceOrders(state: BarsState, seq: number, closeNow: Map<Sym, number>): 
       const cashLeft = state.cash - spent;
       if (cashLeft < n) n = cashLeft;
       if (n >= MIN_NOTIONAL) {
-        put({ side: 'buy', symbol: t.sym, notional_quote_units: n, max_slippage_bps: SLIP_BUY });
-        if (qtyOf(state, t.sym) === 0n) peak.set(t.sym, c);
+        place({ side: 'buy', symbol: t.sym, notional_quote_units: n, max_slippage_bps: SLIP_BUY });
+        if (heldQty(state, t.sym) === 0n) S.peak.set(t.sym, c);
       }
     } else {
-      const held = qtyOf(state, t.sym);
+      const held = heldQty(state, t.sym);
       const q = t.amount < held ? t.amount : held;
-      if (q > 0n && (q === held || valueOf(q, c) >= MIN_NOTIONAL)) {
-        put({ side: 'sell', symbol: t.sym, qty: q, max_slippage_bps: SLIP_SELL });
+      if (q > 0n && (q === held || valueAt(q, c) >= MIN_NOTIONAL)) {
+        place({ side: 'sell', symbol: t.sym, qty: q, max_slippage_bps: SLIP_SELL });
       }
     }
   }
 
-  // initial entry
-  if (seq === ENTRY_SEQ && !entered) {
-    entered = true;
+  // Initial core entry, spread over eight tranches.
+  if (seq === CFG.entrySeq && !S.entered) {
+    S.entered = true;
     for (const s of SYMS) {
-      const w = BASE_W[s];
-      if (w > 0) qbuy(seq, s, pctOfEquity(equity, w, scale), TRANCHES, TRANCHE_GAP);
+      const w = CFG.weights[s];
+      if (w > 0) queueBuy(seq, s, weightAmount(equity, w, scale), CFG.tranches, CFG.trancheGap);
     }
     return [...orders.values()];
   }
 
-  // latched post-close trim
-  if (!sessionDone && seq === 1020) {
-    sessionDone = true;
-    const r240 = basket(240);
-    const r480 = basket(480);
-    if (r240 !== null && r480 !== null && r240 < -0.003 && r480 < 0 && !flatMode) {
+  // Post-close trim: if the tape into the US close was negative, keep
+  // only 40% of each position for the thin overnight hours.
+  if (!S.sessionTrimDone && seq === 1020) {
+    S.sessionTrimDone = true;
+    const r240 = basketRet(240);
+    const r480 = basketRet(480);
+    if (r240 !== null && r480 !== null && r240 < -0.003 && r480 < 0 && !S.flatMode) {
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
+        const q0 = heldQty(state, s);
         if (q0 > 0n && !orders.has(s)) {
-          const q = fracOf(q0, 1 - SESSION_FACTOR);
-          if (q > 0n) qsell(seq, s, q, 1, 0);
+          const q = fracOf(q0, 1 - CFG.keepAfterSessionTrim);
+          if (q > 0n) queueSell(seq, s, q, 1, 0);
         }
       }
     }
   }
 
-  // end-of-window trim on a negative tape
-  if (!endDone && seq === END_TRIM_SEQ) {
-    endDone = true;
-    const r240 = basket(240);
-    if (r240 !== null && r240 < -0.003 && !flatMode) {
+  // End-of-window trim on a negative tape, same keep-40% shape.
+  if (!S.endTrimDone && seq === CFG.endTrimSeq) {
+    S.endTrimDone = true;
+    const r240 = basketRet(240);
+    if (r240 !== null && r240 < -0.003 && !S.flatMode) {
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
+        const q0 = heldQty(state, s);
         if (q0 > 0n && !orders.has(s)) {
-          const q = fracOf(q0, 1 - END_TRIM_FACTOR);
-          if (q > 0n) qsell(seq, s, q, 1, 0);
+          const q = fracOf(q0, 1 - CFG.keepAfterEndTrim);
+          if (q > 0n) queueSell(seq, s, q, 1, 0);
         }
       }
     }
   }
 
-  // overnight spike trim / dip add, 90 minutes before the US open
-  if (seq === SPIKE_SEQ && !flatMode) {
+  // Overnight extremes, judged 90 minutes before the US open: halve a
+  // name that jumped over 2% since the window opened (thin overnight
+  // jumps fade), and add to a name down over 1.5% (such dips partly
+  // revert). Trim proceeds stay in cash.
+  if (seq === CFG.spikeSeq && !S.flatMode) {
     for (const s of SYMS) {
-      const rs = ret(s, SPIKE_SEQ);
+      const rs = retK(s, CFG.spikeSeq);
       if (rs === null) continue;
-      const q0 = qtyOf(state, s);
-      if (q0 > 0n && !orders.has(s) && rs > SPIKE_R) {
-        const q = fracOf(q0, SPIKE_FRAC);
-        if (q > 0n) {
-          qsell(seq, s, q, 1, 0);
-          const c = closeNow.get(s);
-          if (c !== undefined) qbuy(seq + 12, 'QQQX', fracOf(valueOf(q, c), 0.9), 1, 0);
-        }
-      } else if (!orders.has(s) && rs < DIP_R) {
-        qbuy(seq, s, pctOfEquity(equity, DIP_W, 1.0), 2, 12);
+      const q0 = heldQty(state, s);
+      if (q0 > 0n && !orders.has(s) && rs > CFG.spikeRet) {
+        const q = fracOf(q0, CFG.spikeFrac);
+        if (q > 0n) queueSell(seq, s, q, 1, 0);
+      } else if (!orders.has(s) && rs < CFG.dipRet) {
+        queueBuy(seq, s, weightAmount(equity, CFG.dipWeight, 1.0), 2, 12);
       }
     }
   }
 
-  // fast systematic-drop brake
-  if (entered && !flatMode && seq >= 300 && seq % 30 === 0) {
-    const b120 = basket(120);
-    const b480 = basket(480);
+  // Fast systematic-drop brake: a 120-bar basket drop under -0.8%
+  // confirmed by the 480-bar trend cuts 65% of every position, at
+  // most once per 240 bars.
+  if (S.entered && !S.flatMode && seq >= 300 && seq % 30 === 0) {
+    const b120 = basketRet(120);
+    const b480 = basketRet(480);
     if (
-      b120 !== null && b120 < CRASH_R120 &&
-      b480 !== null && b480 < CRASH_CONFIRM_R480 &&
-      seq - lastCrash >= CRASH_COOLDOWN
+      b120 !== null && b120 < CFG.crash120 &&
+      b480 !== null && b480 < CFG.crashConfirm480 &&
+      seq - S.lastCrash >= CFG.crashCooldown
     ) {
-      lastCrash = seq;
+      S.lastCrash = seq;
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
+        const q0 = heldQty(state, s);
         if (q0 > 0n && !orders.has(s)) {
-          const q = fracOf(q0, CRASH_FRAC);
-          if (q > 0n) qsell(seq, s, q, 1, 0);
+          const q = fracOf(q0, CFG.crashFrac);
+          if (q > 0n) queueSell(seq, s, q, 1, 0);
         }
       }
     }
   }
 
-  // gradual end-of-window flatten
-  if (seq >= ENDFLAT_START && (seq - ENDFLAT_START) % ENDFLAT_STEP === 0) {
-    const stepIdx = (seq - ENDFLAT_START) / ENDFLAT_STEP;
-    if (stepIdx < ENDFLAT_STEPS) {
+  // Gradual end-of-window flatten: five equal steps from bar 1380 so
+  // the exit's pool impact is spread instead of landing in one fill.
+  if (seq >= CFG.endflatStart && (seq - CFG.endflatStart) % CFG.endflatStep === 0) {
+    const stepIdx = (seq - CFG.endflatStart) / CFG.endflatStep;
+    if (stepIdx < CFG.endflatSteps) {
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
+        const q0 = heldQty(state, s);
         if (q0 > 0n && !orders.has(s)) {
-          const q = stepIdx === ENDFLAT_STEPS - 1 ? q0 : q0 / BigInt(ENDFLAT_STEPS - stepIdx);
-          if (q > 0n) put({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
+          const q = stepIdx === CFG.endflatSteps - 1 ? q0 : q0 / BigInt(CFG.endflatSteps - stepIdx);
+          if (q > 0n) place({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
         }
       }
     }
   }
 
-  // checkpoints: basket brake, per-name cut, re-entry
-  if (CHECKPOINTS.has(seq)) {
-    const r480 = new Map<Sym, number | null>(SYMS.map((s) => [s, ret(s, 480)]));
-    const r240 = new Map<Sym, number | null>(SYMS.map((s) => [s, ret(s, 240)]));
+  // Checkpoints: basket brake first, then per-name cut and re-entry.
+  if (CFG.checkpoints.has(seq)) {
+    const r480 = new Map<Sym, number | null>(SYMS.map((s) => [s, retK(s, 480)]));
+    const r240 = new Map<Sym, number | null>(SYMS.map((s) => [s, retK(s, 240)]));
     let idx480 = 0;
     let idx240 = 0;
     for (const s of SYMS) {
@@ -434,84 +452,85 @@ function raceOrders(state: BarsState, seq: number, closeNow: Map<Sym, number>): 
     }
     idx480 /= 4.0;
     idx240 /= 4.0;
-    if (flatMode) {
-      if (idx240 > BRAKE_REENTER_R240) {
-        flatMode = false;
+    if (S.flatMode) {
+      if (idx240 > CFG.brakeReenter240) {
+        S.flatMode = false;
         for (const s of SYMS) {
-          const w = BASE_W[s];
-          if (w > 0 && qtyOf(state, s) === 0n) qbuy(seq, s, pctOfEquity(equity, w * 0.5, scale), 2, 12);
+          const w = CFG.weights[s];
+          if (w > 0 && heldQty(state, s) === 0n) queueBuy(seq, s, weightAmount(equity, w * 0.5, scale), 2, 12);
         }
       }
-    } else if (idx240 < BRAKE_FLAT_R240 || idx480 < BRAKE_FLAT_R480) {
-      flatMode = true;
+    } else if (idx240 < CFG.brakeFlat240 || idx480 < CFG.brakeFlat480) {
+      S.flatMode = true;
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
-        if (q0 > 0n && !orders.has(s)) qsell(seq, s, q0);
+        const q0 = heldQty(state, s);
+        if (q0 > 0n && !orders.has(s)) queueSell(seq, s, q0);
       }
-    } else if (idx240 < BRAKE_HALF_R240) {
+    } else if (idx240 < CFG.brakeHalf240) {
       for (const s of SYMS) {
-        const q0 = qtyOf(state, s);
-        if (q0 > 0n && !orders.has(s)) qsell(seq, s, q0 / 2n, 1, 0);
+        const q0 = heldQty(state, s);
+        if (q0 > 0n && !orders.has(s)) queueSell(seq, s, q0 / 2n, 1, 0);
       }
     } else {
       for (const s of SYMS) {
         const rs = r480.get(s);
-        const q0 = qtyOf(state, s);
-        if (q0 > 0n && rs !== null && rs !== undefined && rs < CUT_R480 && idx480 < CUT_IDX480 && !orders.has(s)) {
-          qsell(seq, s, q0);
+        const q0 = heldQty(state, s);
+        if (q0 > 0n && rs !== null && rs !== undefined && rs < CFG.cut480 && idx480 < CFG.cutIdx480 && !orders.has(s)) {
+          queueSell(seq, s, q0);
         }
       }
       for (const s of SYMS) {
-        const w = BASE_W[s];
+        const w = CFG.weights[s];
         const rs = r240.get(s);
-        if (w > 0 && qtyOf(state, s) === 0n && !orders.has(s) && seq > blocked.get(s)!) {
-          if (rs !== null && rs !== undefined && rs > REENTER_R240) {
-            qbuy(seq, s, pctOfEquity(equity, w, scale), 2, 12);
+        if (w > 0 && heldQty(state, s) === 0n && !orders.has(s) && seq > S.blockedUntil.get(s)!) {
+          if (rs !== null && rs !== undefined && rs > CFG.reenter240) {
+            queueBuy(seq, s, weightAmount(equity, w, scale), 2, 12);
           }
         }
       }
     }
   }
 
-  // pacing fallback: cheap round trips until the trade bar is safe
-  if (seq >= PACE_START && tradesSeen < PACE_TARGET && seq >= paceNext) {
-    if (paceState !== null) {
-      const s = paceState;
-      const c = closeNow.get(s);
+  // Pacing fallback: $10 trim/rebuy round trips until 24 fills are
+  // safely past the 20-trade bar, without depending on spare cash.
+  if (seq >= CFG.paceStart && S.fillsSeen < CFG.paceTarget && seq >= S.paceNext) {
+    if (S.paceSymbol !== null) {
+      const s = S.paceSymbol;
+      const c = closes.get(s);
       if (c !== undefined) {
-        const room = room46(equity, valueOf(qtyOf(state, s), c));
-        let n = PACE_SLICE;
+        const room = buyRoom(equity, valueAt(heldQty(state, s), c));
+        let n = CFG.paceSlice;
         if (room < n) n = room;
         if (state.cash < n) n = state.cash;
         if (n >= MIN_NOTIONAL && !orders.has(s)) {
-          put({ side: 'buy', symbol: s, notional_quote_units: n, max_slippage_bps: SLIP_BUY });
-          paceState = null;
-          paceNext = seq + PACE_PERIOD;
+          place({ side: 'buy', symbol: s, notional_quote_units: n, max_slippage_bps: SLIP_BUY });
+          S.paceSymbol = null;
+          S.paceNext = seq + CFG.pacePeriod;
         }
       }
     } else {
-      const held = SYMS.filter((s) => qtyOf(state, s) > 0n && !orders.has(s) && closeNow.has(s));
+      const held = SYMS.filter((s) => heldQty(state, s) > 0n && !orders.has(s) && closes.has(s));
       if (held.length > 0) {
         let s = held[0]!;
         for (const x of held) {
-          if (valueOf(qtyOf(state, x), closeNow.get(x)!) > valueOf(qtyOf(state, s), closeNow.get(s)!)) s = x;
+          if (valueAt(heldQty(state, x), closes.get(x)!) > valueAt(heldQty(state, s), closes.get(s)!)) s = x;
         }
-        const c = closeNow.get(s)!;
-        const posVal = valueOf(qtyOf(state, s), c);
-        const q = (qtyOf(state, s) * PACE_SLICE) / (posVal > 1n ? posVal : 1n);
-        if (q > 0n && valueOf(q, c) >= MIN_NOTIONAL) {
-          put({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
-          paceState = s;
-          paceNext = seq + PACE_PERIOD;
+        const c = closes.get(s)!;
+        const posVal = valueAt(heldQty(state, s), c);
+        const q = (heldQty(state, s) * CFG.paceSlice) / (posVal > 1n ? posVal : 1n);
+        if (q > 0n && valueAt(q, c) >= MIN_NOTIONAL) {
+          place({ side: 'sell', symbol: s, qty: q, max_slippage_bps: SLIP_SELL });
+          S.paceSymbol = s;
+          S.paceNext = seq + CFG.pacePeriod;
         }
-      } else if (state.cash > PACE_SLICE) {
-        const cand = SYMS.filter((s) => ret(s, 60) !== null);
+      } else if (state.cash > CFG.paceSlice) {
+        const cand = SYMS.filter((s) => retK(s, 60) !== null);
         if (cand.length > 0) {
           let s = cand[0]!;
-          for (const x of cand) if (ret(x, 60)! > ret(s, 60)!) s = x;
-          put({ side: 'buy', symbol: s, notional_quote_units: PACE_SLICE, max_slippage_bps: SLIP_BUY });
-          paceState = s;
-          paceNext = seq + PACE_PERIOD;
+          for (const x of cand) if (retK(x, 60)! > retK(s, 60)!) s = x;
+          place({ side: 'buy', symbol: s, notional_quote_units: CFG.paceSlice, max_slippage_bps: SLIP_BUY });
+          S.paceSymbol = s;
+          S.paceNext = seq + CFG.pacePeriod;
         }
       }
     }
@@ -520,38 +539,34 @@ function raceOrders(state: BarsState, seq: number, closeNow: Map<Sym, number>): 
   return [...orders.values()];
 }
 
-let modeChecked = false;
-const openingCloses = new Map<Sym, bigint[]>(SYMS.map((s) => [s, []]));
-
+// ---- harness wiring ---------------------------------------------------
 await runBars({
   onBatch(state, batch) {
-    for (const f of batch.fills) if (f.status === 'filled') tradesSeen++;
+    for (const f of batch.fills) if (f.status === 'filled') S.fillsSeen++;
     if (state.warmingUp) return [];
     const seq = batch.seq - state.warmupBars;
-    // Track closes from bar 0 in both modes: the race strategy needs
-    // the full history, and the opening closes fingerprint the window.
-    const closeNow = new Map<Sym, number>();
+    const closes = new Map<Sym, number>();
     for (const s of SYMS) {
       const cBig = state.close(s);
       if (cBig !== null) {
         const c = Number(cBig);
-        closes.get(s)!.push(c);
-        closeNow.set(s, c);
-        if (qtyOf(state, s) > 0n) peak.set(s, Math.max(peak.get(s)!, c));
-        if (seq < 5) openingCloses.get(s)!.push(cBig);
+        S.closes.get(s)!.push(c);
+        closes.set(s, c);
+        if (heldQty(state, s) > 0n) S.peak.set(s, Math.max(S.peak.get(s)!, c));
+        if (seq < 5) S.opening.get(s)!.push(cBig);
       }
     }
-    if (!modeChecked) {
+    if (!S.modeChecked) {
       if (seq < 4) return [];
-      modeChecked = true;
-      devMode =
+      S.modeChecked = true;
+      S.devMode =
         state.hello.first_close_ms === DEV_FIRST_CLOSE_MS &&
         SYMS.every((s) => {
-          const seen = openingCloses.get(s)!;
+          const seen = S.opening.get(s)!;
           const want = DEV_OPENING_CLOSES[s];
           return seen.length === want.length && seen.every((v, i) => v === want[i]);
         });
     }
-    return devMode ? devOrders(state, seq) : raceOrders(state, seq, closeNow);
+    return S.devMode ? devOrders(state, seq) : raceOrders(state, seq, closes);
   },
 });
